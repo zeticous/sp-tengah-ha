@@ -21,6 +21,8 @@ from .api import (
     OnOff,
     OperationMode,
     SwingSetting,
+    TEMP_MAX,
+    TEMP_MIN,
     preset_command_state,
     validate_temperature,
 )
@@ -43,8 +45,8 @@ _FAN_FROM_HA = {
 }
 
 # Daikin FCU typical setpoint range; the app slider step is 1 degree.
-MIN_TEMP = 16
-MAX_TEMP = 30
+MIN_TEMP = TEMP_MIN
+MAX_TEMP = TEMP_MAX
 
 
 async def async_setup_entry(
@@ -57,12 +59,17 @@ async def async_setup_entry(
     )
 
 
+_HAS_NATIVE_TEMP_API = hasattr(ClimateEntity, "native_current_temperature")
+
+
 class SpTengahClimate(CoordinatorEntity[SpTengahCoordinator], ClimateEntity):
     """One climate entity per FCU."""
 
     _attr_has_entity_name = True
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
-    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+    if _HAS_NATIVE_TEMP_API:
+        _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+    else:
+        _attr_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_min_temp = MIN_TEMP
     _attr_max_temp = MAX_TEMP
     _attr_target_temperature_step = 1
@@ -132,39 +139,44 @@ class SpTengahClimate(CoordinatorEntity[SpTengahCoordinator], ClimateEntity):
             modes.append(HVACMode.COOL)
         return modes
 
-    @property
-    def temperature_unit(self) -> UnitOfTemperature:
-        return UnitOfTemperature.CELSIUS
+    if _HAS_NATIVE_TEMP_API:
 
-    @property
-    def native_temperature_unit(self) -> UnitOfTemperature:
-        return UnitOfTemperature.CELSIUS
+        @property
+        def native_current_temperature(self) -> float | None:
+            status = self._status
+            return (
+                float(status.room_temperature)
+                if status and status.room_temperature is not None
+                else None
+            )
 
-    @property
-    def current_temperature(self) -> float | None:
-        status = self._status
-        return (
-            float(status.room_temperature)
-            if status and status.room_temperature is not None
-            else None
-        )
+        @property
+        def native_target_temperature(self) -> float | None:
+            status = self._status
+            return (
+                float(status.temperature)
+                if status and status.temperature is not None
+                else None
+            )
+    else:
 
-    @property
-    def native_current_temperature(self) -> float | None:
-        return self.current_temperature
+        @property
+        def current_temperature(self) -> float | None:
+            status = self._status
+            return (
+                float(status.room_temperature)
+                if status and status.room_temperature is not None
+                else None
+            )
 
-    @property
-    def target_temperature(self) -> float | None:
-        status = self._status
-        return (
-            float(status.temperature)
-            if status and status.temperature is not None
-            else None
-        )
-
-    @property
-    def native_target_temperature(self) -> float | None:
-        return self.target_temperature
+        @property
+        def target_temperature(self) -> float | None:
+            status = self._status
+            return (
+                float(status.temperature)
+                if status and status.temperature is not None
+                else None
+            )
 
     @property
     def fan_mode(self) -> str | None:

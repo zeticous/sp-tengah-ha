@@ -349,7 +349,9 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
         future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         existing = self._pending.get(thing_name)
         if existing is not None and not existing[2].done():
-            existing[2].cancel()
+            existing[2].set_exception(
+                HomeAssistantError("Superseded by a newer command")
+            )
         self._pending[thing_name] = (state, time.monotonic(), future)
         try:
             await self._ws.send_str(FcuCommand(thing_name, state).to_json())
