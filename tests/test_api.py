@@ -1,0 +1,358 @@
+"""Unit tests for the pure helpers in api.py.
+
+Run with pytest in a Home Assistant development environment:
+    python -m pytest tests/test_api.py
+"""
+
+import json
+
+from custom_components.sp_tengah_aircon import api
+
+
+def test_normalize_account():
+    assert api.normalize_account("0012345678") == "12345678"
+    assert api.normalize_account("00-1234-5678") == "00-1234-5678"
+    assert api.normalize_account("12345678") == "12345678"
+
+
+def test_build_ws_url():
+    url = api.build_ws_url("0012345678", ["unitA", "unitB"])
+    assert url == (
+        "wss://sphc-gateway.api.spdigital.sg"
+        "/gateway/authenticated/v2/fcu_status_and_control/ws"
+        "?utility_account=12345678&thing_name=unitA&thing_name=unitB"
+    )
+
+
+def test_command_payloads():
+    cmd = api.FcuCommand(
+        "unitA",
+        api.CommandState(
+            on_off=api.OnOff.ON, operation_mode=api.OperationMode.COOL, temperature=22
+        ),
+    )
+    assert json.loads(cmd.to_json()) == {
+        "thing_name": "unitA",
+        "state": {"set_onoff": "ON", "set_mode": "COOL", "set_temp": "22"},
+    }
+    fan = api.FcuCommand(
+        "u1",
+        api.CommandState(
+            fan_speed=api.FanSpeed.HIGH,
+            set_silent=api.OnOff.OFF,
+            swing_setting=api.SwingSetting.FULL,
+            set_turbo=api.OnOff.OFF,
+            set_sleep=api.OnOff.ON,
+        ),
+    )
+    assert fan.to_payload()["state"] == {
+        "set_fan": "HIGH",
+        "set_silent": "OFF",
+        "set_swing": "FULL",
+        "set_turbo": "OFF",
+        "set_sleep": "ON",
+    }
+
+
+def test_parse_envelopes():
+    env = api.parse_envelope(
+        json.dumps(
+            {
+                "type": "shadow_state",
+                "data": [
+                    {
+                        "thing_name": "u1",
+                        "display_name": "Living Room",
+                        "is_on": True,
+                        "is_online": True,
+                        "fan_speed": "LOW",
+                        "operation_mode": "COOL",
+                        "temperature": 23,
+                        "room_temperature": 27,
+                        "is_turbo_mode": False,
+                        "is_silent_mode": False,
+                        "is_sleep_mode": False,
+                        "swing_setting": "STOP",
+                        "enabled_fan_speeds": ["LOW", "HIGH"],
+                        "enabled_operation_modes": ["COOL"],
+                        "error_code": "",
+                    }
+                ],
+            }
+        )
+    )
+    assert env.type == "shadow_state" and len(env.statuses) == 1
+    s = env.statuses[0]
+    assert (
+        s.thing_name,
+        s.display_name,
+        s.is_on,
+        s.temperature,
+        s.room_temperature,
+        s.fan_speed,
+        s.operation_mode,
+    ) == ("u1", "Living Room", True, 23, 27, "LOW", "COOL")
+    ack = api.parse_envelope(
+        {
+            "type": "fcu_control_success",
+            "data": {"thing_name": "u1", "message": "success"},
+        }
+    )
+    assert ack.type == "fcu_control_success" and ack.statuses == []
+    err = api.parse_envelope(
+        {
+            "type": "error",
+            "data": {
+                "error": "authentication_error",
+                "error_description": "requested FCU is either not paired or not owned by the user",
+            },
+        }
+    )
+    assert "not paired" in (err.error or "")
+
+
+def test_rest_status_payload():
+    s = api.FcuStatus.from_payload(
+        {
+            "thing_name": "u9",
+            "is_on": True,
+            "is_online": True,
+            "operation_mode": "DRY",
+            "fan_speed": "AUTO",
+            "temperature": 24,
+            "room_temperature": 28,
+            "enabled_turbo_mode": True,
+            "enabled_sleep": False,
+        }
+    )
+    assert s.thing_name == "u9" and s.operation_mode == "DRY" and s.temperature == 24
+
+
+def test_login_payloads_match_app():
+    p = api.build_login_payload("user@example.com", "secret")
+    assert p["grant_type"] == "http://auth0.com/oauth/grant-type/password-realm"
+    assert p["realm"] == "Username-Password-Authentication"
+    assert p["audience"] == "https://profile.up.spdigital.sg/"
+    assert p["scope"] == "openid profile email user_metadata offline_access"
+    c = api.build_mfa_challenge_payload("mfatok", "auth123")
+    assert c == {
+        "client_id": api.DEFAULT_CLIENT_ID,
+        "challenge_type": "oob",
+        "mfa_token": "mfatok",
+        "authenticator_id": "auth123",
+    }
+    o = api.build_mfa_oob_payload("mfatok", "challenge-code", "654321")
+    assert o == {
+        "grant_type": "http://auth0.com/oauth/grant-type/mfa-oob",
+        "mfa_token": "mfatok",
+        "oob_code": "challenge-code",
+        "binding_code": "654321",
+        "client_id": api.DEFAULT_CLIENT_ID,
+    }
+    otp = api.build_mfa_otp_payload("mfatok", "123456")
+    assert otp["grant_type"] == "http://auth0.com/oauth/grant-type/mfa-otp"
+    assert otp["otp"] == "123456" and otp["mfa_token"] == "mfatok"
+
+
+def test_cooling_account_discovery():
+    payload = {
+        "data": {
+            "premiseDetails": {
+                "premises": [
+                    {
+                        "accountNo": "12345",
+                        "accounts": [
+                            {
+                                "accountNo": "12345",
+                                "system": "EBS",
+                                "premiseAddressFull": "1 Example Cres",
+                                "activeServices": ["water", "cooling"],
+                            },
+                            {
+                                "accountNo": "99999",
+                                "system": "MSSL",
+                                "activeServices": ["electricity"],
+                            },
+                        ],
+                    }
+                ]
+            }
+        }
+    }
+    out = api._cooling_accounts_from_payload(payload)
+    assert len(out) == 1
+    assert out[0]["account_no"] == "12345" and out[0]["system"] == "EBS"
+    assert out[0]["address"] == "1 Example Cres"
+    payload2 = {
+        "data": {
+            "premiseDetails": {
+                "premises": [
+                    {
+                        "accountNo": "777",
+                        "accounts": [{"accountNo": "888", "activeServices": []}],
+                    }
+                ]
+            }
+        }
+    }
+    assert api._cooling_accounts_from_payload(payload2) == []
+
+
+def test_envelope_error_code():
+    env = api.parse_envelope(
+        {
+            "type": "error",
+            "data": {
+                "error": "timeout_error",
+                "error_description": "Max timeout exceeded",
+            },
+        }
+    )
+    assert env.error_code == "timeout_error"
+    assert env.error == "Max timeout exceeded"
+    ok = api.parse_envelope({"type": "custom_ping", "data": {}})
+    assert ok.error_code is None
+
+
+def test_preset_and_temperature_helpers():
+    turbo = api.preset_command_state("turbo")
+    assert turbo is not None and turbo.to_payload() == {
+        "set_turbo": "ON",
+        "set_silent": "OFF",
+    }
+    silent = api.preset_command_state("silent")
+    assert silent is not None and silent.to_payload() == {
+        "set_turbo": "OFF",
+        "set_silent": "ON",
+    }
+    sleep = api.preset_command_state("sleep")
+    assert sleep is not None and sleep.to_payload() == {"set_sleep": "ON"}
+    none = api.preset_command_state(None)
+    assert none is not None and none.to_payload() == {
+        "set_turbo": "OFF",
+        "set_silent": "OFF",
+        "set_sleep": "OFF",
+    }
+    assert api.preset_command_state("bogus") is None
+    assert api.validate_temperature(22.4) == 22
+    assert api.validate_temperature(22.5) == 23
+    assert api.validate_temperature(16) == 16
+    assert api.validate_temperature(30) == 30
+    for bad in (15, 31):
+        try:
+            api.validate_temperature(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for {bad}")
+
+
+def test_token_expiry_helper():
+    import base64
+
+    def fake_jwt(exp):
+        def enc(b):
+            return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+        return (
+            enc(b'{"alg":"none"}')
+            + "."
+            + enc(json.dumps({"exp": exp}).encode())
+            + ".sig"
+        )
+
+    assert api.token_expiry(fake_jwt(1234567890)) == 1234567890
+    assert api.token_expiry("not-a-jwt") is None
+    assert api.token_expiry(None) is None
+
+
+def test_apply_command_to_status():
+    s = api.FcuStatus(
+        thing_name="u1",
+        is_on=False,
+        fan_speed="LOW",
+        operation_mode="COOL",
+        temperature=22,
+        is_turbo_mode=False,
+        is_silent_mode=False,
+        is_sleep_mode=False,
+        swing_setting="STOP",
+    )
+    out = api.apply_command_to_status(
+        s,
+        api.CommandState(
+            on_off=api.OnOff.ON,
+            fan_speed=api.FanSpeed.HIGH,
+            set_silent=api.OnOff.OFF,
+            temperature=25,
+            swing_setting=api.SwingSetting.FULL,
+        ),
+    )
+    assert out.is_on is True and out.fan_speed == "HIGH"
+    assert out.temperature == 25 and out.swing_setting == "FULL"
+    assert s.is_on is False  # original untouched (dataclasses.replace)
+    same = api.apply_command_to_status(s, api.CommandState())
+    assert same is s
+
+
+def test_envelope_error_string_data():
+    env = api.parse_envelope({"type": "error", "data": "plain failure"})
+    assert env.error == "plain failure"
+    env2 = api.parse_envelope({"type": "error", "data": {"error": "boom"}})
+    assert env2.error == "boom"
+
+
+def test_mfa_authenticator_classification():
+    assert api.is_oob_authenticator({"type": "phone", "oob_channel": "sms"})
+    assert api.is_oob_authenticator({"type": "email"})
+    assert api.is_oob_authenticator({"type": "SMS"})
+    assert api.is_oob_authenticator({"type": "oob"})
+    assert not api.is_oob_authenticator({"type": "otp"})
+    assert api.is_otp_authenticator({"type": "totp"})
+    assert api.is_otp_authenticator({"type": "OTP"})
+    assert not api.is_otp_authenticator({"type": "phone"})
+
+
+def test_normalize_tokens_non_dict():
+    out = api._normalize_tokens(["not", "a", "dict"])  # type: ignore[arg-type]
+    assert out["access_token"] is None and out["mfa_required"] is False
+
+
+def test_cooling_discovery_skips_none_account_no():
+    payload = {
+        "data": {
+            "premiseDetails": {
+                "premises": [
+                    {
+                        "accountNo": "12345",
+                        "accounts": [
+                            {
+                                "accountNo": None,
+                                "system": "EBS",
+                                "activeServices": ["cooling"],
+                            },
+                            {
+                                "accountNo": "67890",
+                                "system": "EBS",
+                                "activeServices": ["cooling"],
+                            },
+                        ],
+                    }
+                ]
+            }
+        }
+    }
+    out = api._cooling_accounts_from_payload(payload)
+    assert [a["account_no"] for a in out] == ["67890"]
+
+
+if __name__ == "__main__":
+    tests = [
+        (n, f)
+        for n, f in sorted(globals().items())
+        if n.startswith("test_") and callable(f)
+    ]
+    for name, fn in tests:
+        fn()
+        print(f"PASS {name}")
+    print(f"{len(tests)} tests passed")

@@ -1,0 +1,56 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "SP account login",
+        "description": "Log in with the same username and password you use in the SP Utilities app. You will be asked for a one-time code (SMS or email) if MFA is enabled. Your password is only used for this login and is not stored.",
+        "data": {
+          "username": "SP username / email",
+          "password": "Password"
+        }
+      },
+      "mfa_select": {
+        "title": "Choose one-time code delivery",
+        "description": "Two-factor authentication is required. Choose how to receive the code.",
+        "data": {
+          "authenticator_id": "Send code via"
+        }
+      },
+      "mfa_code": {
+        "title": "Enter one-time code",
+        "description": "Enter the code sent to you. Complete this step promptly. The login session expires after a few minutes.",
+        "data": {
+          "code": "One-time code"
+        }
+      },
+      "select_account": {
+        "title": "Select cooling account",
+        "description": "Multiple Tengah cooling accounts were found for this login. Choose the premise to control.",
+        "data": {
+          "account_no": "Cooling account"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate SP Tengah Aircon",
+        "description": "Your stored login has expired or been revoked. Log in again with your SP username and password.",
+        "data": {
+          "username": "SP username / email",
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Login failed. Check your username and password.",
+      "cannot_connect": "Could not connect to SP services. Try again later.",
+      "mfa_failed": "Could not complete two-factor authentication. The code or session may have expired. Please try logging in again."
+    },
+    "abort": {
+      "no_cooling_account": "No Tengah cooling account was found for this login. Make sure your SP account has a paired Tengah (centralised cooling) service.",
+      "no_units": "No paired air conditioning units were found for this account.",
+      "already_configured": "This SP account is already configured.",
+      "reauth_successful": "Re-authentication was successful.",
+      "account_mismatch": "The cooling account for this login does not match the account already configured. Remove and re-add the integration to switch accounts.",
+      "no_mfa_authenticators": "No usable two-factor authenticator was found for this account."
+    }
+  }
+}

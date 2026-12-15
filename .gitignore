@@ -1,0 +1,12 @@
+# Local prototype token files: never commit credentials
+tokens.local.json
+*.local.json
+*token*.json
+.env
+.storage/
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
