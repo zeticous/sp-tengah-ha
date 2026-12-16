@@ -376,6 +376,10 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
         self._ack_timeouts = getattr(self, "_ack_timeouts", 0) + 1
         if self._ack_timeouts >= 2:
             self._ack_timeouts = 0
+            _LOGGER.warning(
+                "Repeated SP Tengah acknowledgement timeouts; "
+                "closing websocket to reconnect"
+            )
             asyncio.get_running_loop().create_task(self._close_websocket())
 
     async def async_send_command(self, thing_name: str, state: CommandState) -> None:
