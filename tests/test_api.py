@@ -476,9 +476,14 @@ class _FakeWS:
 
     def __init__(self) -> None:
         self.sent: list[str] = []
+        self.close_calls = 0
 
     async def send_str(self, msg: str) -> None:
         self.sent.append(msg)
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.closed = True
 
 
 def _fake_coordinator():
@@ -486,6 +491,7 @@ def _fake_coordinator():
 
     coord = object.__new__(coord_mod.SpTengahCoordinator)
     coord._pending = {}
+    coord._ack_timeouts = 0
     coord._ws = _FakeWS()
     return coord
 
@@ -546,6 +552,31 @@ def test_send_command_superseded_follows_newer_failure():
         results = await asyncio.gather(t1, t2, return_exceptions=True)
         assert all(isinstance(r, HomeAssistantError) for r in results)
         assert all("boom" in str(r) for r in results)
+
+    asyncio.run(run())
+
+
+def test_ack_timeouts_trigger_reconnect():
+    import asyncio
+
+    from homeassistant.exceptions import HomeAssistantError
+
+    async def run() -> None:
+        coord = _fake_coordinator()
+        coord._ACK_TIMEOUT = 0.2
+        for _ in range(2):
+            try:
+                await coord.async_send_command(
+                    "unit", api.CommandState(on_off=api.OnOff.ON)
+                )
+            except HomeAssistantError as err:
+                assert "Timed out" in str(err)
+            else:
+                raise AssertionError("expected timeout error")
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.1)
+        assert coord._ws.closed
+        assert coord._ws.close_calls >= 1
 
     asyncio.run(run())
 

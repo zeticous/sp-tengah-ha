@@ -57,6 +57,8 @@ def get_coordinator(entry: ConfigEntry) -> SpTengahCoordinator:
 
 
 class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
+    _ACK_TIMEOUT = 10.0
+
     def __init__(
         self, hass: HomeAssistant, entry: ConfigEntry, api: SpTengahApi
     ) -> None:
@@ -79,6 +81,7 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
         self._last_success: dict[str, float] = {}
         self._warn_last: dict[str, float] = {}
         self._pending: dict[str, tuple[CommandState, float, asyncio.Future[None]]] = {}
+        self._ack_timeouts = 0
         self._ws: ClientWebSocketResponse | None = None
         self._ws_task: asyncio.Task | None = None
         self._stop = asyncio.Event()
@@ -313,6 +316,7 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
                 return None
             thing = str(data.get("thing_name") or data.get("thingName") or "")
             pending_entry = self._pending.pop(thing, None)
+            self._ack_timeouts = 0
             if pending_entry is not None:
                 pending, sent_at, future = pending_entry
                 if not future.done():
@@ -355,14 +359,24 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
     async def _await_pending(self, future: asyncio.Future[None]) -> None:
         while True:
             try:
-                await asyncio.wait_for(asyncio.shield(future), timeout=10)
+                await asyncio.wait_for(
+                    asyncio.shield(future), timeout=self._ACK_TIMEOUT
+                )
                 return
             except _Superseded as sup:
                 future = sup.next_future
-            except TimeoutError:
-                raise HomeAssistantError(
-                    "Timed out waiting for SP Tengah acknowledgement"
-                ) from None
+
+    async def _close_websocket(self) -> None:
+        ws = self._ws
+        if ws is not None and not ws.closed:
+            with suppress(Exception):
+                await ws.close()
+
+    def _note_ack_timeout(self) -> None:
+        self._ack_timeouts = getattr(self, "_ack_timeouts", 0) + 1
+        if self._ack_timeouts >= 2:
+            self._ack_timeouts = 0
+            asyncio.get_running_loop().create_task(self._close_websocket())
 
     async def async_send_command(self, thing_name: str, state: CommandState) -> None:
         if self._ws is None or self._ws.closed:
@@ -371,7 +385,13 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
             )
         existing = self._pending.get(thing_name)
         if existing is not None and not existing[2].done() and existing[0] == state:
-            await self._await_pending(existing[2])
+            try:
+                await self._await_pending(existing[2])
+            except TimeoutError:
+                self._note_ack_timeout()
+                raise HomeAssistantError(
+                    "Timed out waiting for SP Tengah acknowledgement"
+                ) from None
             return
         future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         future.add_done_callback(_consume_future)
@@ -398,6 +418,14 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
             raise HomeAssistantError(f"Failed to send command: {err}") from err
         try:
             await self._await_pending(future)
+        except TimeoutError:
+            entry = self._pending.get(thing_name)
+            if entry is not None and entry[2] is future:
+                del self._pending[thing_name]
+            self._note_ack_timeout()
+            raise HomeAssistantError(
+                "Timed out waiting for SP Tengah acknowledgement"
+            ) from None
         except HomeAssistantError:
             entry = self._pending.get(thing_name)
             if entry is not None and entry[2] is future:
