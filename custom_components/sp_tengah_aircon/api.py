@@ -301,36 +301,68 @@ def preset_command_state(preset_mode: str | None) -> CommandState | None:
 
 
 def _cooling_accounts_from_payload(payload: dict) -> list[dict]:
-    """premiseDetails payload -> active accounts whose activeServices contains cooling.
+    """premiseDetails payload -> candidate accounts, cooling-labelled first.
 
-    No fallback: if no account advertises cooling, return an empty list
-    rather than guessing (the premise account number may belong to a
-    different service, e.g. electricity).
+    No status/premise gates (the app's picker applies none); whether a
+    candidate really has paired FCUs is decided by probing getPairedFCUs.
     """
     premises = (((payload or {}).get("data") or {}).get("premiseDetails") or {}).get(
         "premises"
     ) or []
-    out = []
+    labelled: list[dict] = []
+    others: list[dict] = []
+    premise_cands: list[dict] = []
+    seen: set[str] = set()
+
+    def _add(bucket: list[dict], cand: dict) -> None:
+        key = normalize_account(str(cand["account_no"]))
+        if key in seen:
+            return
+        seen.add(key)
+        bucket.append(cand)
+
     for p in premises:
-        if p.get("active") is False or p.get("signedUp") is False:
+        if not isinstance(p, dict):
             continue
         for a in p.get("accounts") or []:
-            status = a.get("accountStatus")
-            if status and str(status).lower() != "active":
+            if not isinstance(a, dict):
                 continue
-            services = [str(s).lower() for s in (a.get("activeServices") or [])]
-            if "cooling" in services and a.get("accountNo"):
-                out.append(
-                    {
-                        "account_no": a.get("accountNo"),
-                        "premise_account_no": p.get("accountNo"),
-                        "address": a.get("premiseAddressFull")
-                        or p.get("premiseAddressFull"),
-                        "system": a.get("system"),
-                        "active_services": a.get("activeServices"),
-                    }
-                )
-    return out
+            number = a.get("accountNo") or a.get("ebsAccountNo")
+            if not number:
+                continue
+            raw_services = a.get("activeServices")
+            if isinstance(raw_services, str):
+                services = [raw_services]
+            elif isinstance(raw_services, list):
+                services = [str(s) for s in raw_services]
+            else:
+                services = []
+            is_labelled = any("cooling" in s.strip().lower() for s in services)
+            _add(
+                labelled if is_labelled else others,
+                {
+                    "account_no": number,
+                    "premise_account_no": p.get("accountNo"),
+                    "address": a.get("premiseAddressFull")
+                    or p.get("premiseAddressFull"),
+                    "system": a.get("system"),
+                    "active_services": a.get("activeServices"),
+                    "cooling_labelled": is_labelled,
+                },
+            )
+        if p.get("accountNo"):
+            _add(
+                premise_cands,
+                {
+                    "account_no": p.get("accountNo"),
+                    "premise_account_no": p.get("accountNo"),
+                    "address": p.get("premiseAddressFull"),
+                    "system": None,
+                    "active_services": None,
+                    "cooling_labelled": False,
+                },
+            )
+    return labelled + others + premise_cands
 
 
 def is_oob_authenticator(auth: dict) -> bool:
@@ -566,7 +598,27 @@ class SpTengahApi:
         data = await self._graphql(
             YGGDRASIL_GRAPHQL_URL, PREMISE_DETAILS_QUERY, None, access_token, id_token
         )
-        return _cooling_accounts_from_payload({"data": data})
+        candidates = _cooling_accounts_from_payload({"data": data})
+        tiers = (
+            [c for c in candidates if c.get("cooling_labelled")],
+            [c for c in candidates if not c.get("cooling_labelled")],
+        )
+        for tier in tiers:
+            found = []
+            for cand in tier:
+                try:
+                    units = await self.get_paired_fcus(
+                        access_token, str(cand["account_no"]), id_token
+                    )
+                except SpAuthError:
+                    raise
+                except SpApiError:
+                    continue
+                if units:
+                    found.append(cand)
+            if found:
+                return found
+        return []
 
     async def get_paired_fcus(
         self, access_token: str, account: str, id_token: str | None = None

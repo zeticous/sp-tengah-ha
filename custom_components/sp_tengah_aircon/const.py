@@ -33,7 +33,7 @@ GET_PAIRED_FCUS_QUERY = (
 )
 
 # No variables: premises/accounts are derived from the access token.
-# The Tengah cooling account is the one whose activeServices contains "cooling".
+# Cooling-labelled accounts sort first; discovery probes the rest.
 PREMISE_DETAILS_QUERY = """query {
   premiseDetails {
     premises {
@@ -45,6 +45,7 @@ PREMISE_DETAILS_QUERY = """query {
         accountStatus
         accountType
         system
+        ebsAccountNo
         premiseAddressFull
         activeServices
       }

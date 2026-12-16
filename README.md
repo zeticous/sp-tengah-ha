@@ -64,7 +64,7 @@ Notes:
 
 - **"Login failed"**: check you're using the same username and password as the SP app login.
 - **OTP expired / MFA failed**: restart the config flow and enter the code quickly after requesting it.
-- **"No Tengah cooling account found"**: your SP account has no active *cooling* service, so pair the units in the SP app first, then retry.
+- **"No Tengah cooling account found"**: no paired cooling units were found on any account on your SP login, so pair the units in the SP app first, then retry.
 - **Integration asks to re-authenticate**: your refresh token was revoked (for example, the password changed). Run setup again with your current password.
 - **Entity unavailable**: the unit is offline in SP's cloud (check the SP app). HA recovers automatically when it comes back.
 

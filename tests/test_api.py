@@ -180,9 +180,11 @@ def test_cooling_account_discovery():
         }
     }
     out = api._cooling_accounts_from_payload(payload)
-    assert len(out) == 1
     assert out[0]["account_no"] == "12345" and out[0]["system"] == "EBS"
     assert out[0]["address"] == "1 Example Cres"
+    assert out[0]["cooling_labelled"] is True
+    # Unlabelled accounts and the premise number follow as probe candidates.
+    assert [a["account_no"] for a in out] == ["12345", "99999"]
     payload2 = {
         "data": {
             "premiseDetails": {
@@ -195,7 +197,9 @@ def test_cooling_account_discovery():
             }
         }
     }
-    assert api._cooling_accounts_from_payload(payload2) == []
+    out2 = api._cooling_accounts_from_payload(payload2)
+    assert [a["account_no"] for a in out2] == ["888", "777"]
+    assert all(a["cooling_labelled"] is False for a in out2)
 
 
 def test_envelope_error_code():
@@ -343,7 +347,128 @@ def test_cooling_discovery_skips_none_account_no():
         }
     }
     out = api._cooling_accounts_from_payload(payload)
-    assert [a["account_no"] for a in out] == ["67890"]
+    assert [a["account_no"] for a in out] == ["67890", "12345"]
+    assert out[0]["account_no"] == "67890"
+
+
+def test_discovery_no_status_or_premise_gates():
+    payload = {
+        "data": {
+            "premiseDetails": {
+                "premises": [
+                    {
+                        "accountNo": "111",
+                        "active": False,
+                        "signedUp": False,
+                        "accounts": [
+                            {
+                                "accountNo": "222",
+                                "accountStatus": "REGISTERED",
+                                "activeServices": ["CentralisedCooling"],
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+    }
+    out = api._cooling_accounts_from_payload(payload)
+    assert out[0]["account_no"] == "222"
+    assert out[0]["cooling_labelled"] is True
+
+
+def test_discovery_ebs_number_and_string_services():
+    payload = {
+        "data": {
+            "premiseDetails": {
+                "premises": [
+                    {
+                        "accountNo": "111",
+                        "accounts": [
+                            {
+                                "accountNo": None,
+                                "ebsAccountNo": "555",
+                                "activeServices": "cooling",
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+    }
+    out = api._cooling_accounts_from_payload(payload)
+    assert out[0]["account_no"] == "555"
+    assert out[0]["cooling_labelled"] is True
+
+
+def test_discovery_ordering_and_dedup():
+    payload = {
+        "data": {
+            "premiseDetails": {
+                "premises": [
+                    {
+                        "accountNo": "111",
+                        "accounts": [
+                            {"accountNo": "111", "activeServices": ["electricity"]}
+                        ],
+                    },
+                    {
+                        "accountNo": "222",
+                        "accounts": [
+                            {"accountNo": "222", "activeServices": ["cooling"]},
+                            {"accountNo": "222", "activeServices": ["cooling"]},
+                        ],
+                    },
+                ]
+            }
+        }
+    }
+    out = api._cooling_accounts_from_payload(payload)
+    assert [a["account_no"] for a in out] == ["222", "111"]
+
+
+def test_discover_probes_paired_fcus():
+    import asyncio
+
+    api_obj = object.__new__(api.SpTengahApi)
+    payload_data = {
+        "premiseDetails": {
+            "premises": [
+                {
+                    "accountNo": "111",
+                    "accounts": [
+                        {"accountNo": "111", "activeServices": ["electricity"]},
+                        {"accountNo": "222", "activeServices": ["cooling"]},
+                    ],
+                }
+            ]
+        }
+    }
+
+    async def fake_graphql(url, query, variables, access_token, id_token=None):
+        return payload_data
+
+    calls = []
+
+    async def fake_paired(access_token, account, id_token=None):
+        calls.append(account)
+        return [{"display_name": "x", "thing_name": "t"}] if account == "222" else []
+
+    api_obj._graphql = fake_graphql
+    api_obj.get_paired_fcus = fake_paired
+    out = asyncio.run(api_obj.discover_cooling_accounts("tok"))
+    assert [c["account_no"] for c in out] == ["222"]
+    assert calls == ["222"]
+
+    async def fake_paired_fallback(access_token, account, id_token=None):
+        calls.append(account)
+        return [{"display_name": "x", "thing_name": "t"}] if account == "111" else []
+
+    api_obj.get_paired_fcus = fake_paired_fallback
+    calls.clear()
+    out = asyncio.run(api_obj.discover_cooling_accounts("tok"))
+    assert [c["account_no"] for c in out] == ["111"]
+    assert calls == ["222", "111"]
 
 
 if __name__ == "__main__":
