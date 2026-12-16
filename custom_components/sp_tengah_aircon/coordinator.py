@@ -40,6 +40,17 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
+class _Superseded(Exception):
+    def __init__(self, next_future: asyncio.Future[None]) -> None:
+        super().__init__("superseded")
+        self.next_future = next_future
+
+
+def _consume_future(fut: asyncio.Future[None]) -> None:
+    if not fut.cancelled():
+        fut.exception()
+
+
 def get_coordinator(entry: ConfigEntry) -> SpTengahCoordinator:
     """Return the coordinator stored on the config entry at setup."""
     return entry.runtime_data.coordinator
@@ -341,17 +352,31 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
         return None
 
     # -- commands ------------------------------------------------------------
+    async def _await_pending(self, future: asyncio.Future[None]) -> None:
+        while True:
+            try:
+                await asyncio.wait_for(asyncio.shield(future), timeout=10)
+                return
+            except _Superseded as sup:
+                future = sup.next_future
+            except TimeoutError:
+                raise HomeAssistantError(
+                    "Timed out waiting for SP Tengah acknowledgement"
+                ) from None
+
     async def async_send_command(self, thing_name: str, state: CommandState) -> None:
         if self._ws is None or self._ws.closed:
             raise HomeAssistantError(
                 "SP Tengah connection is not ready yet. Please try again in a few seconds."
             )
-        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         existing = self._pending.get(thing_name)
+        if existing is not None and not existing[2].done() and existing[0] == state:
+            await self._await_pending(existing[2])
+            return
+        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        future.add_done_callback(_consume_future)
         if existing is not None and not existing[2].done():
-            existing[2].set_exception(
-                HomeAssistantError("Superseded by a newer command")
-            )
+            existing[2].set_exception(_Superseded(future))
         self._pending[thing_name] = (state, time.monotonic(), future)
         try:
             await self._ws.send_str(FcuCommand(thing_name, state).to_json())
@@ -359,21 +384,25 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
             entry = self._pending.get(thing_name)
             if entry is not None and entry[2] is future:
                 del self._pending[thing_name]
+            if not future.done():
+                future.cancel()
             raise
         except Exception as err:
             entry = self._pending.get(thing_name)
             if entry is not None and entry[2] is future:
                 del self._pending[thing_name]
+            if not future.done():
+                future.set_exception(
+                    HomeAssistantError(f"Failed to send command: {err}")
+                )
             raise HomeAssistantError(f"Failed to send command: {err}") from err
         try:
-            await asyncio.wait_for(future, timeout=10)
-        except TimeoutError:
+            await self._await_pending(future)
+        except HomeAssistantError:
             entry = self._pending.get(thing_name)
             if entry is not None and entry[2] is future:
                 del self._pending[thing_name]
-            raise HomeAssistantError(
-                "Timed out waiting for SP Tengah acknowledgement"
-            ) from None
+            raise
         except asyncio.CancelledError:
             entry = self._pending.get(thing_name)
             if entry is not None and entry[2] is future:

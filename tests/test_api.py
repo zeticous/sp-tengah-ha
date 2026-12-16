@@ -471,6 +471,85 @@ def test_discover_probes_paired_fcus():
     assert calls == ["222", "111"]
 
 
+class _FakeWS:
+    closed = False
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def send_str(self, msg: str) -> None:
+        self.sent.append(msg)
+
+
+def _fake_coordinator():
+    from custom_components.sp_tengah_aircon import coordinator as coord_mod
+
+    coord = object.__new__(coord_mod.SpTengahCoordinator)
+    coord._pending = {}
+    coord._ws = _FakeWS()
+    return coord
+
+
+def test_send_command_coalesces_identical():
+    import asyncio
+
+    async def run() -> None:
+        coord = _fake_coordinator()
+        state = api.CommandState(on_off=api.OnOff.ON)
+        t1 = asyncio.create_task(coord.async_send_command("unit", state))
+        await asyncio.sleep(0.05)
+        t2 = asyncio.create_task(coord.async_send_command("unit", state))
+        await asyncio.sleep(0.05)
+        assert len(coord._ws.sent) == 1
+        coord._pending["unit"][2].set_result(None)
+        await asyncio.gather(t1, t2)
+
+    asyncio.run(run())
+
+
+def test_send_command_superseded_follows_newer_success():
+    import asyncio
+
+    async def run() -> None:
+        coord = _fake_coordinator()
+        t1 = asyncio.create_task(
+            coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.ON))
+        )
+        await asyncio.sleep(0.05)
+        t2 = asyncio.create_task(
+            coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.OFF))
+        )
+        await asyncio.sleep(0.05)
+        assert len(coord._ws.sent) == 2
+        coord._pending["unit"][2].set_result(None)
+        await asyncio.gather(t1, t2)
+
+    asyncio.run(run())
+
+
+def test_send_command_superseded_follows_newer_failure():
+    import asyncio
+
+    from homeassistant.exceptions import HomeAssistantError
+
+    async def run() -> None:
+        coord = _fake_coordinator()
+        t1 = asyncio.create_task(
+            coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.ON))
+        )
+        await asyncio.sleep(0.05)
+        t2 = asyncio.create_task(
+            coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.OFF))
+        )
+        await asyncio.sleep(0.05)
+        coord._pending["unit"][2].set_exception(HomeAssistantError("boom"))
+        results = await asyncio.gather(t1, t2, return_exceptions=True)
+        assert all(isinstance(r, HomeAssistantError) for r in results)
+        assert all("boom" in str(r) for r in results)
+
+    asyncio.run(run())
+
+
 if __name__ == "__main__":
     tests = [
         (n, f)
