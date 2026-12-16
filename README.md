@@ -89,8 +89,9 @@ I reverse-engineered the protocol from the SP Utilities Android app. In short:
 1. Auth0 password-realm login (+ OOB SMS/email OTP challenge: `mfa_token` →
    `/mfa/challenge` → `mfa-oob` grant with the challenge `oob_code` and your
    entered code as `binding_code`; authenticator-app TOTP uses `mfa-otp`).
-2. `premiseDetails` GraphQL (no variables) → choose the account whose
-   `activeServices` contains `cooling`.
+2. `premiseDetails` GraphQL (no variables) → candidate accounts (those
+   advertising `cooling` first); `getPairedFCUs` decides — accounts with
+   paired units win.
 3. `getPairedFCUs` GraphQL → unit list (`displayName`, `thingName`).
 4. WebSocket `sphc-gateway…/fcu_status_and_control/ws?utility_account=…&thing_name=…`
    (Bearer + id-token handshake) → `shadow_state` snapshots, `mqtt_update`
