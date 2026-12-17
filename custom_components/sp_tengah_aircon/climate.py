@@ -5,6 +5,7 @@ from __future__ import annotations
 from homeassistant.components.climate import (
     ClimateEntity,
     ClimateEntityFeature,
+    HVACAction,
     HVACMode,
 )
 from homeassistant.config_entries import ConfigEntry
@@ -177,6 +178,33 @@ class SpTengahClimate(CoordinatorEntity[SpTengahCoordinator], ClimateEntity):
                 if status and status.temperature is not None
                 else None
             )
+
+    @property
+    def hvac_action(self) -> HVACAction | None:
+        """Current activity, so bridges (HomeKit, Google, Alexa) show the right state."""
+        status = self._status
+        if status is None:
+            return None
+        if status.is_on is False:
+            return HVACAction.OFF
+        mode = (status.operation_mode or "").upper()
+        if mode == "COOL":
+            return HVACAction.COOLING
+        if mode == "HEAT":
+            return HVACAction.HEATING
+        if mode == "DRY":
+            return HVACAction.DRYING
+        if mode == "FAN":
+            return HVACAction.FAN
+        if mode == "AUTO":
+            if status.room_temperature is None or status.temperature is None:
+                return HVACAction.IDLE
+            if status.room_temperature > status.temperature:
+                return HVACAction.COOLING
+            if status.room_temperature < status.temperature:
+                return HVACAction.HEATING
+            return HVACAction.IDLE
+        return HVACAction.IDLE
 
     @property
     def fan_mode(self) -> str | None:

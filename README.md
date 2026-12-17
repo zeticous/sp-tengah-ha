@@ -60,6 +60,26 @@ Notes:
 - When a command succeeds, the entity updates as soon as SP acknowledges it. State is also checked against SP every minute.
 - If you pair or unpair a unit in the SP app later, remove and re-add the integration to refresh the unit list. Reauthenticating also refreshes it.
 
+## Apple Home / HomeKit
+
+These entities work in the Home app through Home Assistant's HomeKit Bridge, but
+Apple's accessory model is narrower than this integration's. The limitations
+below come from HomeKit itself, not from this integration:
+
+- **Only Off and Cool are offered.** HomeKit's thermostat service has just four
+  states: Off, Heat, Cool and Auto. There is no Dry or Fan-only, so HA maps both
+  onto Cool and drops them when Cool is also available. Use Home Assistant (or
+  Assist / a dashboard) for Dry and Fan-only.
+- **Auto fan speed isn't in the speed slider.** HomeKit's rotation speed is a
+  percentage slider built from the named speeds (Low / Medium / High); Auto is a
+  separate switch characteristic, which the Home app often doesn't show for a
+  thermostat's linked fan.
+- **Heat and Auto modes** appear only if your unit actually advertises them.
+
+If you need Auto or the missing modes as tappable buttons in the Home app, add
+helper entities (for example an `input_boolean` with an automation calling
+`climate.set_fan_mode: auto`, or an `input_select` per mode) and bridge those.
+
 ## Troubleshooting
 
 - **"Login failed"**: check you're using the same username and password as the SP app login.
