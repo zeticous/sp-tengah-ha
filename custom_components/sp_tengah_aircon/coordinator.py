@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import timedelta
 
 from aiohttp import ClientWebSocketResponse, WSMsgType
@@ -40,6 +41,14 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
+@dataclass
+class _PendingCommand:
+    state: CommandState
+    future: asyncio.Future[None]
+    sent: bool = False
+    stale_acks: int = 0
+
+
 def _consume_future(fut: asyncio.Future[None]) -> None:
     if not fut.cancelled():
         fut.exception()
@@ -57,6 +66,7 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
     _RETRY_WINDOW = 600.0
     _RETRY_PAUSE = 5.0
     _WS_POLL = 1.0
+    _WATCHDOG_TICK = 15.0
 
     def __init__(
         self, hass: HomeAssistant, entry: ConfigEntry, api: SpTengahApi
@@ -79,13 +89,14 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
         self._statuses: dict[str, FcuStatus] = {}
         self._last_success: dict[str, float] = {}
         self._warn_last: dict[str, float] = {}
-        self._pending: dict[str, tuple[CommandState, asyncio.Future[None]]] = {}
+        self._pending: dict[str, _PendingCommand] = {}
         self._retry_tasks: dict[str, asyncio.Task] = {}
         self._ack_timeouts = 0
         self._last_rx = 0.0
         self._connected_at = 0.0
         self._fast_reconnect = False
         self._force_refresh_next = False
+        self._wake = asyncio.Event()
         self._ws: ClientWebSocketResponse | None = None
         self._ws_task: asyncio.Task | None = None
         self._stop = asyncio.Event()
@@ -212,9 +223,9 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
         for task in list(self._retry_tasks.values()):
             task.cancel()
         self._retry_tasks.clear()
-        for _state, future in self._pending.values():
-            if not future.done():
-                future.cancel()
+        for entry in self._pending.values():
+            if not entry.future.done():
+                entry.future.cancel()
         self._pending.clear()
         if self._ws_task is not None:
             task = self._ws_task
@@ -306,14 +317,21 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
                         _LOGGER.debug("Tengah WebSocket error: %s", err)
                 finally:
                     self._ws = None
+                    for entry in self._pending.values():
+                        entry.stale_acks = 0
                 if not self._stop.is_set():
                     if self._fast_reconnect:
                         self._fast_reconnect = False
                         backoff = 5
-                        await asyncio.sleep(1)
+                        delay = 1.0
                     else:
-                        await asyncio.sleep(backoff)
+                        delay = backoff
                         backoff = min(backoff * 2, 60)
+                    self._wake.clear()
+                    try:
+                        await asyncio.wait_for(self._wake.wait(), timeout=delay)
+                    except asyncio.TimeoutError:
+                        pass
         finally:
             if self._ws_task is asyncio.current_task():
                 self._ws_task = None
@@ -337,17 +355,21 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
             if not isinstance(data, dict):
                 return None
             thing = str(data.get("thing_name") or data.get("thingName") or "")
-            pending_entry = self._pending.pop(thing, None)
+            entry = self._pending.get(thing)
             self._ack_timeouts = 0
-            if pending_entry is not None:
-                pending_state, future = pending_entry
-                if not future.done():
-                    future.set_result(None)
-                if thing in self._statuses:
-                    self._statuses[thing] = apply_command_to_status(
-                        self._statuses[thing], pending_state
-                    )
-                    self.async_set_updated_data(dict(self._statuses))
+            if entry is not None and entry.stale_acks:
+                entry.stale_acks -= 1
+                return None
+            if entry is None or not entry.sent:
+                return None
+            self._pending.pop(thing, None)
+            if not entry.future.done():
+                entry.future.set_result(None)
+            if thing in self._statuses:
+                self._statuses[thing] = apply_command_to_status(
+                    self._statuses[thing], entry.state
+                )
+                self.async_set_updated_data(dict(self._statuses))
         elif env.type == "error":
             code = env.error_code
             if code == "authentication_error":
@@ -361,6 +383,7 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
                     "gateway:timeout_error",
                     f"Tengah gateway timeout_error: {env.error}",
                 )
+                self._request_fast_reconnect()
                 return "reconnect"
             data = env.raw.get("data")
             thing = None
@@ -368,8 +391,8 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
                 thing = data.get("thing_name") or data.get("thingName")
             if thing:
                 entry = self._pending.pop(str(thing), None)
-                if entry is not None and not entry[1].done():
-                    entry[1].set_result(None)
+                if entry is not None and not entry.future.done():
+                    entry.future.set_result(None)
             self._warn_throttled(
                 f"gateway:{code}", f"Tengah gateway error: {env.error}"
             )
@@ -382,9 +405,13 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
             with suppress(Exception):
                 await ws.close()
 
+    def _request_fast_reconnect(self) -> None:
+        self._fast_reconnect = True
+        self._wake.set()
+
     async def _watchdog(self) -> None:
         while not self._stop.is_set() and self._ws is not None:
-            await asyncio.sleep(15)
+            await asyncio.sleep(self._WATCHDOG_TICK)
             now = time.monotonic()
             last = getattr(self, "_last_rx", 0.0)
             if last and now - last >= self._SILENCE_TIMEOUT:
@@ -394,7 +421,7 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
                     now - last,
                 )
                 self._force_refresh_next = True
-                self._fast_reconnect = True
+                self._request_fast_reconnect()
                 await self._close_websocket()
                 return
             if now - self._connected_at >= self._MAX_SESSION:
@@ -402,7 +429,7 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
                     "Recycling SP Tengah gateway connection after %.0fs",
                     now - self._connected_at,
                 )
-                self._fast_reconnect = True
+                self._request_fast_reconnect()
                 await self._close_websocket()
                 return
 
@@ -419,26 +446,31 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
             _LOGGER.debug("Tengah send failed: %s", err)
             return False
 
-    async def _wait_or_done(self, future: asyncio.Future[None], delay: float) -> bool:
-        try:
+    async def _wait_or_done(self, future: asyncio.Future[None], delay: float) -> None:
+        with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(asyncio.shield(future), timeout=delay)
-            return True
-        except asyncio.TimeoutError:
-            return future.done()
 
     async def _deliver(
         self, thing_name: str, state: CommandState, future: asyncio.Future[None]
     ) -> None:
         started = time.monotonic()
         attempts = 0
+        reconnect_requested = False
         try:
             while not future.done() and time.monotonic() - started < self._RETRY_WINDOW:
                 entry = self._pending.get(thing_name)
-                if entry is None or entry[1] is not future:
+                if entry is None or entry.future is not future:
                     return
+                entry.sent = True
                 if not await self._try_send(thing_name, state):
+                    if self._pending.get(thing_name) is entry:
+                        entry.sent = False
+                    if not reconnect_requested:
+                        self._request_fast_reconnect()
+                        reconnect_requested = True
                     await self._wait_or_done(future, self._WS_POLL)
                     continue
+                reconnect_requested = False
                 attempts += 1
                 try:
                     await asyncio.wait_for(
@@ -454,12 +486,12 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
                         f"SP Tengah not acknowledging {thing_name}; "
                         "reconnecting and retrying in background",
                     )
-                    self._fast_reconnect = True
+                    self._request_fast_reconnect()
                     await self._close_websocket()
                     await self._wait_or_done(future, self._RETRY_PAUSE)
             if not future.done():
                 entry = self._pending.get(thing_name)
-                if entry is not None and entry[1] is future:
+                if entry is not None and entry.future is future:
                     del self._pending[thing_name]
                 future.set_result(None)
                 self._warn_throttled(
@@ -470,21 +502,30 @@ class SpTengahCoordinator(DataUpdateCoordinator[dict[str, FcuStatus]]):
         except asyncio.CancelledError:
             raise
         finally:
-            if self._pending.get(thing_name, (None, None))[1] is future:
+            entry = self._pending.get(thing_name)
+            if entry is not None and entry.future is future:
                 del self._pending[thing_name]
 
     async def async_send_command(self, thing_name: str, state: CommandState) -> None:
         existing = self._pending.get(thing_name)
-        if existing is not None and not existing[1].done() and existing[0] == state:
+        if (
+            existing is not None
+            and not existing.future.done()
+            and existing.state == state
+        ):
             return
         future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         future.add_done_callback(_consume_future)
-        if existing is not None and not existing[1].done():
-            existing[1].set_result(None)
+        stale_acks = 0
+        if existing is not None and not existing.future.done():
+            stale_acks = existing.stale_acks + (1 if existing.sent else 0)
+            existing.future.set_result(None)
         old_task = self._retry_tasks.get(thing_name)
         if old_task is not None and not old_task.done():
             old_task.cancel()
-        self._pending[thing_name] = (state, future)
+        self._pending[thing_name] = _PendingCommand(
+            state, future, stale_acks=stale_acks
+        )
         task = asyncio.get_running_loop().create_task(
             self._deliver(thing_name, state, future)
         )

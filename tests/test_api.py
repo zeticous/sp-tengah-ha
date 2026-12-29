@@ -486,6 +486,8 @@ class _FakeWS:
 
 
 def _fake_coordinator():
+    import asyncio
+
     from custom_components.sp_tengah_aircon import coordinator as coord_mod
 
     coord = object.__new__(coord_mod.SpTengahCoordinator)
@@ -515,6 +517,10 @@ def _fake_coordinator():
     coord._WS_POLL = 1.0
     coord._fast_reconnect = False
     coord._force_refresh_next = False
+    coord._wake = asyncio.Event()
+    coord._stop = asyncio.Event()
+    coord._last_rx = 0.0
+    coord._connected_at = 0.0
     return coord
 
 
@@ -579,6 +585,10 @@ def test_send_command_superseded_replaces_pending():
         assert len(coord._ws.sent) == 2
         _ack(coord)
         await asyncio.sleep(0.05)
+        assert "unit" in coord._pending
+        assert coord._statuses["unit"].is_on is False
+        _ack(coord)
+        await asyncio.sleep(0.05)
         assert "unit" not in coord._pending
 
     asyncio.run(run())
@@ -616,6 +626,181 @@ def test_delivery_gives_up_quietly_after_window():
         await asyncio.sleep(0.8)
         assert "unit" not in coord._pending
         assert coord._statuses["unit"].is_on is False
+
+    asyncio.run(run())
+
+
+def test_delivery_requests_reconnect_when_socket_down():
+    import asyncio
+
+    async def run() -> None:
+        coord = _fake_coordinator()
+        coord._ws = None
+        coord._RETRY_WINDOW = 0.3
+        coord._WS_POLL = 0.05
+        await coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.ON))
+        await asyncio.sleep(0.08)
+        assert coord._fast_reconnect
+        assert coord._wake.is_set()
+        assert coord._statuses["unit"].is_on is False
+        coord._pending["unit"].future.set_result(None)
+        await asyncio.sleep(0.1)
+        assert not coord._retry_tasks
+        assert "unit" not in coord._pending
+        assert not coord._statuses["unit"].is_on
+
+    asyncio.run(run())
+
+
+def test_watchdog_recycles_session():
+    import asyncio
+    import time
+
+    async def run() -> None:
+        coord = _fake_coordinator()
+        coord._WATCHDOG_TICK = 0.01
+        coord._MAX_SESSION = 0.05
+        coord._SILENCE_TIMEOUT = 100.0
+        coord._last_rx = time.monotonic()
+        coord._connected_at = time.monotonic() - 1.0
+        await asyncio.wait_for(coord._watchdog(), timeout=0.5)
+        assert coord._fast_reconnect
+        assert coord._ws.close_calls == 1
+        assert not coord._force_refresh_next
+
+    asyncio.run(run())
+
+
+def test_watchdog_refreshes_after_silence():
+    import asyncio
+    import time
+
+    async def run() -> None:
+        coord = _fake_coordinator()
+        coord._WATCHDOG_TICK = 0.01
+        coord._MAX_SESSION = 100.0
+        coord._SILENCE_TIMEOUT = 0.05
+        coord._last_rx = time.monotonic() - 1.0
+        coord._connected_at = time.monotonic()
+        await asyncio.wait_for(coord._watchdog(), timeout=0.5)
+        assert coord._fast_reconnect
+        assert coord._force_refresh_next
+        assert coord._ws.close_calls == 1
+
+    asyncio.run(run())
+
+
+def test_gateway_error_keeps_old_state():
+    import asyncio
+
+    async def run() -> None:
+        coord = _fake_coordinator()
+        await coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.ON))
+        await asyncio.sleep(0.08)
+        coord._handle_envelope(
+            json.dumps(
+                {
+                    "type": "error",
+                    "data": {"error": "device_offline", "thing_name": "unit"},
+                }
+            )
+        )
+        await asyncio.sleep(0.08)
+        assert "unit" not in coord._pending
+        assert not coord._retry_tasks
+        assert coord._statuses["unit"].is_on is False
+        assert not coord.updates
+
+    asyncio.run(run())
+
+
+def test_timeout_error_requests_fast_reconnect():
+    coord = _fake_coordinator()
+    action = coord._handle_envelope(
+        json.dumps(
+            {
+                "type": "error",
+                "data": {
+                    "error": "timeout_error",
+                    "error_description": "Max timeout exceeded",
+                },
+            }
+        )
+    )
+    assert action == "reconnect"
+    assert coord._fast_reconnect
+    assert coord._wake.is_set()
+
+
+def test_ack_before_send_does_not_complete_pending():
+    import asyncio
+
+    async def run() -> None:
+        coord = _fake_coordinator()
+        await coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.ON))
+        _ack(coord)
+        assert "unit" in coord._pending
+        assert coord._statuses["unit"].is_on is False
+        assert not coord.updates
+        await asyncio.sleep(0.1)
+        assert len(coord._ws.sent) == 1
+        _ack(coord)
+        await asyncio.sleep(0.05)
+        assert "unit" not in coord._pending
+        assert coord._statuses["unit"].is_on is True
+
+    asyncio.run(run())
+
+
+def test_stale_ack_does_not_apply_new_state():
+    import asyncio
+
+    async def run() -> None:
+        coord = _fake_coordinator()
+        await coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.ON))
+        await asyncio.sleep(0.08)
+        await coord.async_send_command("unit", api.CommandState(temperature=24))
+        await asyncio.sleep(0.08)
+        assert len(coord._ws.sent) == 2
+        _ack(coord)
+        await asyncio.sleep(0.05)
+        assert "unit" in coord._pending
+        assert coord._statuses["unit"].is_on is False
+        assert coord._statuses["unit"].temperature == 22
+        assert not coord.updates
+        _ack(coord)
+        await asyncio.sleep(0.05)
+        assert "unit" not in coord._pending
+        assert coord._statuses["unit"].is_on is False
+        assert coord._statuses["unit"].temperature == 24
+        assert coord.updates
+
+    asyncio.run(run())
+
+
+def test_socket_down_wakes_reconnect_once():
+    import asyncio
+
+    async def run() -> None:
+        coord = _fake_coordinator()
+        coord._ws = None
+        coord._WS_POLL = 0.02
+        coord._RETRY_WINDOW = 0.3
+        calls = []
+        original = coord._request_fast_reconnect
+
+        def counting():
+            calls.append(1)
+            original()
+
+        coord._request_fast_reconnect = counting
+        await coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.ON))
+        await asyncio.sleep(0.12)
+        assert len(calls) == 1
+        assert not coord._ws
+        coord._pending["unit"].future.set_result(None)
+        await asyncio.sleep(0.05)
+        assert not coord._retry_tasks
 
     asyncio.run(run())
 
