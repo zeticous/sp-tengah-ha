@@ -57,7 +57,7 @@ show up as climate entities on their own.
 Notes:
 
 - Changing fan speed via this integration also turns Silent mode off, matching what the SP app does.
-- When a command succeeds, the entity updates as soon as SP acknowledges it. State is also checked against SP every minute.
+- Commands are retried in the background until SP confirms them, so a brief SP cloud outage does not fail the action. Entity state changes when SP confirms it, and is also checked against SP every minute.
 - If you pair or unpair a unit in the SP app later, remove and re-add the integration to refresh the unit list. Reauthenticating also refreshes it.
 
 ## Apple Home / HomeKit

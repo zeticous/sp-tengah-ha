@@ -483,7 +483,6 @@ class _FakeWS:
 
     async def close(self) -> None:
         self.close_calls += 1
-        self.closed = True
 
 
 def _fake_coordinator():
@@ -491,9 +490,63 @@ def _fake_coordinator():
 
     coord = object.__new__(coord_mod.SpTengahCoordinator)
     coord._pending = {}
+    coord._retry_tasks = {}
     coord._ack_timeouts = 0
     coord._ws = _FakeWS()
+    coord._warn_last = {}
+    coord._statuses = {
+        "unit": api.FcuStatus(
+            thing_name="unit",
+            is_on=False,
+            operation_mode="COOL",
+            temperature=22,
+            fan_speed="LOW",
+            swing_setting="STOP",
+            is_turbo_mode=False,
+            is_silent_mode=False,
+            is_sleep_mode=False,
+        )
+    }
+    coord.updates = []
+    coord.async_set_updated_data = coord.updates.append
+    coord._ACK_TIMEOUT = 10.0
+    coord._RETRY_WINDOW = 300.0
+    coord._RETRY_PAUSE = 5.0
+    coord._WS_POLL = 1.0
+    coord._fast_reconnect = False
+    coord._force_refresh_next = False
     return coord
+
+
+def _ack(coord, thing="unit"):
+    coord._handle_envelope(
+        json.dumps(
+            {
+                "type": "fcu_control_success",
+                "data": {"thing_name": thing, "message": "ok"},
+            }
+        )
+    )
+
+
+def test_send_command_returns_immediately_and_delivers():
+    import asyncio
+
+    async def run() -> None:
+        coord = _fake_coordinator()
+        state = api.CommandState(on_off=api.OnOff.ON)
+        await asyncio.wait_for(coord.async_send_command("unit", state), timeout=0.2)
+        assert coord._statuses["unit"].is_on is False
+        assert not coord.updates
+        await asyncio.sleep(0.15)
+        assert len(coord._ws.sent) == 1
+        _ack(coord)
+        await asyncio.sleep(0.05)
+        assert "unit" not in coord._pending
+        assert coord._statuses["unit"].is_on is True
+        assert coord.updates and coord.updates[-1]["unit"].is_on is True
+
+    asyncio.run(run())
 
 
 def test_send_command_coalesces_identical():
@@ -502,81 +555,67 @@ def test_send_command_coalesces_identical():
     async def run() -> None:
         coord = _fake_coordinator()
         state = api.CommandState(on_off=api.OnOff.ON)
-        t1 = asyncio.create_task(coord.async_send_command("unit", state))
-        await asyncio.sleep(0.05)
-        t2 = asyncio.create_task(coord.async_send_command("unit", state))
-        await asyncio.sleep(0.05)
-        assert len(coord._ws.sent) == 1
-        coord._pending["unit"][2].set_result(None)
-        await asyncio.gather(t1, t2)
-
-    asyncio.run(run())
-
-
-def test_send_command_superseded_follows_newer_success():
-    import asyncio
-
-    async def run() -> None:
-        coord = _fake_coordinator()
-        t1 = asyncio.create_task(
-            coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.ON))
-        )
-        await asyncio.sleep(0.05)
-        t2 = asyncio.create_task(
-            coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.OFF))
-        )
-        await asyncio.sleep(0.05)
-        assert len(coord._ws.sent) == 2
-        coord._pending["unit"][2].set_result(None)
-        await asyncio.gather(t1, t2)
-
-    asyncio.run(run())
-
-
-def test_send_command_superseded_follows_newer_failure():
-    import asyncio
-
-    from homeassistant.exceptions import HomeAssistantError
-
-    async def run() -> None:
-        coord = _fake_coordinator()
-        t1 = asyncio.create_task(
-            coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.ON))
-        )
-        await asyncio.sleep(0.05)
-        t2 = asyncio.create_task(
-            coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.OFF))
-        )
-        await asyncio.sleep(0.05)
-        coord._pending["unit"][2].set_exception(HomeAssistantError("boom"))
-        results = await asyncio.gather(t1, t2, return_exceptions=True)
-        assert all(isinstance(r, HomeAssistantError) for r in results)
-        assert all("boom" in str(r) for r in results)
-
-    asyncio.run(run())
-
-
-def test_ack_timeouts_trigger_reconnect():
-    import asyncio
-
-    from homeassistant.exceptions import HomeAssistantError
-
-    async def run() -> None:
-        coord = _fake_coordinator()
-        coord._ACK_TIMEOUT = 0.2
-        for _ in range(2):
-            try:
-                await coord.async_send_command(
-                    "unit", api.CommandState(on_off=api.OnOff.ON)
-                )
-            except HomeAssistantError as err:
-                assert "Timed out" in str(err)
-            else:
-                raise AssertionError("expected timeout error")
-            await asyncio.sleep(0.05)
+        await coord.async_send_command("unit", state)
         await asyncio.sleep(0.1)
-        assert coord._ws.closed
-        assert coord._ws.close_calls >= 1
+        await coord.async_send_command("unit", state)
+        await asyncio.sleep(0.15)
+        assert len(coord._ws.sent) == 1
+        _ack(coord)
+        await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+
+
+def test_send_command_superseded_replaces_pending():
+    import asyncio
+
+    async def run() -> None:
+        coord = _fake_coordinator()
+        await coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.ON))
+        await asyncio.sleep(0.1)
+        await coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.OFF))
+        await asyncio.sleep(0.1)
+        assert coord._statuses["unit"].is_on is False
+        assert len(coord._ws.sent) == 2
+        _ack(coord)
+        await asyncio.sleep(0.05)
+        assert "unit" not in coord._pending
+
+    asyncio.run(run())
+
+
+def test_delivery_retries_until_ack():
+    import asyncio
+
+    async def run() -> None:
+        coord = _fake_coordinator()
+        coord._ACK_TIMEOUT = 0.15
+        coord._RETRY_PAUSE = 0.15
+        coord._RETRY_WINDOW = 1.0
+        await coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.ON))
+        await asyncio.sleep(0.9)
+        assert len(coord._ws.sent) >= 2
+        assert coord._ws.close_calls >= 2
+        _ack(coord)
+        await asyncio.sleep(0.05)
+        assert "unit" not in coord._pending
+        assert not coord._retry_tasks
+
+    asyncio.run(run())
+
+
+def test_delivery_gives_up_quietly_after_window():
+    import asyncio
+
+    async def run() -> None:
+        coord = _fake_coordinator()
+        coord._ACK_TIMEOUT = 0.1
+        coord._RETRY_PAUSE = 0.1
+        coord._RETRY_WINDOW = 0.35
+        await coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.ON))
+        await asyncio.sleep(0.8)
+        assert "unit" not in coord._pending
+        assert coord._statuses["unit"].is_on is False
 
     asyncio.run(run())
 
