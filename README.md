@@ -36,7 +36,15 @@ show up as climate entities on their own.
 
 ## Installation
 
-### HACS (recommended)
+### Marketplace (Home Assistant 2026.12 or newer)
+
+1. Open the Marketplace (`/marketplace`), add this repository URL as a custom
+   repository, and accept the warning.
+2. Install **SP Tengah Aircon**, then restart Home Assistant.
+3. Beta versions are published as pre-releases. Pick the latest beta if you
+   want to test one.
+
+### HACS (older Home Assistant versions)
 
 1. In HACS → Integrations → ⋮ → Custom repositories, add this repository URL
    with category **Integration**.
@@ -121,11 +129,11 @@ I reverse-engineered the protocol from the SP Utilities Android app. In short:
 
 ## Development
 
-The protocol helpers have unit tests. Run them with pytest in a Home
-Assistant development environment:
+The tests run with plain pytest. They stub Home Assistant and aiohttp, so
+no Home Assistant install is needed:
 
 ```bash
-python -m pytest tests/test_api.py
+python -m pytest tests
 ```
 
 ## License

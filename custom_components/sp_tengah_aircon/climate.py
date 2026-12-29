@@ -101,7 +101,6 @@ class SpTengahClimate(CoordinatorEntity[SpTengahCoordinator], ClimateEntity):
             "model": "Tengah FCU",
         }
 
-    # -- state -------------------------------------------------------------
     @property
     def _status(self) -> FcuStatus | None:
         return (self.coordinator.data or {}).get(self._thing_name)
@@ -274,7 +273,6 @@ class SpTengahClimate(CoordinatorEntity[SpTengahCoordinator], ClimateEntity):
             "updated_on": status.updated_on,
         }
 
-    # -- commands ------------------------------------------------------------
     async def _send(self, state: CommandState) -> None:
         await self.coordinator.async_send_command(self._thing_name, state)
 
@@ -308,8 +306,9 @@ class SpTengahClimate(CoordinatorEntity[SpTengahCoordinator], ClimateEntity):
         state = CommandState(on_off=OnOff.ON)
         if hvac_mode is not None and hvac_mode != HVACMode.OFF:
             mode = _MODE_FROM_HVAC.get(hvac_mode)
-            if mode is not None:
-                state.operation_mode = mode
+            if mode is None:
+                raise HomeAssistantError(f"Unsupported HVAC mode: {hvac_mode}")
+            state.operation_mode = mode
         if kwargs.get("preset_mode") is not None:
             preset_state = self._preset_state(kwargs["preset_mode"])
             state.set_turbo = preset_state.set_turbo

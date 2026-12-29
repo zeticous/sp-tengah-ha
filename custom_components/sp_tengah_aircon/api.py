@@ -253,7 +253,7 @@ def parse_envelope(text: str | bytes | dict) -> Envelope:
 
 
 def apply_command_to_status(status: FcuStatus, state: CommandState) -> FcuStatus:
-    """Optimistic local update once the gateway acks a command (pure helper)."""
+    """Apply a command state after the gateway acknowledges it."""
     changes = {}
     if state.on_off is not None:
         changes["is_on"] = state.on_off is OnOff.ON
@@ -462,7 +462,6 @@ class SpTengahApi:
         except (ClientError, TimeoutError) as err:
             raise SpApiError(f"transport error: {err}") from err
 
-    # -- Auth ------------------------------------------------------------
     async def _post_token(self, payload: dict) -> dict:
         status, data = await self._request_json("POST", TOKEN_URL, payload=payload)
         tokens = _normalize_tokens(data if isinstance(data, dict) else {})
@@ -569,7 +568,6 @@ class SpTengahApi:
             raise SpAuthError("refresh did not return an access token")
         return tokens
 
-    # -- GraphQL / REST ----------------------------------------------------
     async def _graphql(
         self, url: str, query: str, variables, access_token: str, id_token: str | None
     ) -> dict:

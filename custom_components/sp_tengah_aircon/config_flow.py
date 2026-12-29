@@ -58,7 +58,6 @@ class SpTengahConfigFlow(ConfigFlow, domain=DOMAIN):
         self._is_reauth = False
         self._origin_step = "user"
 
-    # -- helpers ---------------------------------------------------------
     def _api(self) -> SpTengahApi:
         return SpTengahApi(async_get_clientsession(self.hass))
 
@@ -158,7 +157,6 @@ class SpTengahConfigFlow(ConfigFlow, domain=DOMAIN):
             )
         return self.async_create_entry(title="SP Tengah Aircon", data=data)
 
-    # -- steps -------------------------------------------------------------
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -169,7 +167,6 @@ class SpTengahConfigFlow(ConfigFlow, domain=DOMAIN):
         return self._login_form("user", {})
 
     async def async_step_reauth(self, entry_data: dict[str, Any]) -> ConfigFlowResult:
-        # entry_data is a dict copy; entry via _get_reauth_entry().
         self._reauth_entry = self._get_reauth_entry()
         self._is_reauth = True
         self._username = entry_data.get(CONF_USERNAME) or self._reauth_entry.data.get(

@@ -1,8 +1,4 @@
-"""Unit tests for the pure helpers in api.py.
-
-Run with pytest in a Home Assistant development environment:
-    python -m pytest tests/test_api.py
-"""
+"""Unit tests for the API helpers and command delivery."""
 
 import json
 
@@ -521,6 +517,7 @@ def _fake_coordinator():
     coord._stop = asyncio.Event()
     coord._last_rx = 0.0
     coord._connected_at = 0.0
+    coord._ws_generation = 0
     return coord
 
 
@@ -805,13 +802,23 @@ def test_socket_down_wakes_reconnect_once():
     asyncio.run(run())
 
 
-if __name__ == "__main__":
-    tests = [
-        (n, f)
-        for n, f in sorted(globals().items())
-        if n.startswith("test_") and callable(f)
-    ]
-    for name, fn in tests:
-        fn()
-        print(f"PASS {name}")
-    print(f"{len(tests)} tests passed")
+def test_socket_reconnect_resends_pending():
+    import asyncio
+
+    async def run() -> None:
+        coord = _fake_coordinator()
+        coord._ACK_TIMEOUT = 5.0
+        coord._WS_POLL = 0.02
+        await coord.async_send_command("unit", api.CommandState(on_off=api.OnOff.ON))
+        await asyncio.sleep(0.05)
+        assert len(coord._ws.sent) == 1
+        coord._ws_generation += 1
+        await asyncio.sleep(0.1)
+        assert len(coord._ws.sent) == 2
+        assert coord._ws.close_calls == 0
+        _ack(coord)
+        await asyncio.sleep(0.05)
+        assert "unit" not in coord._pending
+        assert coord.updates and coord.updates[-1]["unit"].is_on is True
+
+    asyncio.run(run())
